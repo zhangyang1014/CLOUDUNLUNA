@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>MSE音频播放</title>
+</head>
+<body>
+    <button onclick="loadAudio()">加载音频</button>
+    <button onclick="playAudio()">播放</button>
+    <button onclick="pauseAudio()">暂停</button>
+    
+    <audio id="audioPlayer" controls></audio>
+    
+    <div>进度: <span id="progress">0%</span></div>
+    <div id="supportedFormats" style="margin-top: 20px; padding: 10px; background: #f0f0f0; border-radius: 4px;">
+        <strong>支持的格式：</strong><span id="formatsList">检测中...</span>
+    </div>
+    
+    <script>
+        let mediaSource;
+        let sourceBuffer;
+        let websocket;
+        let audioQueue = [];
+        let isAppending = false;
+        let isMediaSourceReady = false; // 标记MediaSource是否已准备好
+        
+        // 常见的MSE支持的音频格式
+        const commonMimeTypes = [
+            'audio/mp4; codecs="mp4a.40.2"',  // AAC in MP4 (最常用)
+            'audio/mp4; codecs="mp4a.40.5"',  // AAC-LC
+            'audio/webm; codecs="opus"',      // Opus in WebM
+            'audio/webm; codecs="vorbis"',    // Vorbis in WebM
+            'audio/mp4',                      // 通用MP4 (可能不支持)
+            'audio/mpeg',                     // MP3 (通常不支持MSE)
+        ];
+        
+        // 检测浏览器支持的格式
+        function checkSupportedFormats() {
+            if (!MediaSource.isTypeSupported) {
+                document.getElementById('formatsList').textContent = '浏览器不支持MediaSource API';
+                return [];
+            }
+            
+            const supported = [];
+            commonMimeTypes.forEach(mimeType => {
+                if (MediaSource.isTypeSupported(mimeType)) {
+                    supported.push(mimeType);
+                }
+            });
+            
+            const formatsText = supported.length > 0 
+                ? supported.join(', ') 
+                : '未检测到支持的格式';
+            document.getElementById('formatsList').textContent = formatsText;
+            
+            console.log('浏览器支持的格式:', supported);
+            return supported;
+        }
+        
+        // 规范化MIME类型（如果服务器发送的是简化的格式）
+        function normalizeMimeType(mimeType) {
+            // 如果服务器发送的是 audio/mp4，尝试添加codecs
+            if (mimeType === 'audio/mp4' || mimeType.startsWith('audio/mp4;')) {
+                // 检查是否已经有 codecs 参数
+                if (!mimeType.includes('codecs=')) {
+                    // 尝试最常见的格式
+                    const candidates = [
+                        'audio/mp4; codecs="mp4a.40.2"',  // AAC-LC (最常用)
+                        'audio/mp4; codecs="mp4a.40.5"',  // AAC-LC 另一种
+                        'audio/mp4; codecs=mp4a.40.2',     // 不带引号
+                    ];
+                    
+                    for (const candidate of candidates) {
+                        if (MediaSource.isTypeSupported(candidate)) {
+                            console.log(`MIME类型已规范化: ${mimeType} -> ${candidate}`);
+                            return candidate;
+                        }
+                    }
+                }
+            }
+            return mimeType;
+        }
+        
+        // 获取所有支持的MP4格式（用于回退）
+        function getSupportedMp4Formats() {
+            const formats = [];
+            const candidates = [
+                'audio/mp4; codecs="mp4a.40.2"',
+                'audio/mp4; codecs="mp4a.40.5"',
+                'audio/mp4; codecs=mp4a.40.2',
+                'audio/mp4; codecs=mp4a.40.5',
+            ];
+            
+            candidates.forEach(format => {
+                if (MediaSource.isTypeSupported(format)) {
+                    formats.push(format);
+                }
+            });
+            
+            return formats;
+        }
+        
+        // 页面加载时检测支持的格式
+        window.addEventListener('DOMContentLoaded', function() {
+            checkSupportedFormats();
+        });
+        
+        function loadAudio() {
+            // 1. 初始化MediaSource
+            mediaSource = new MediaSource();
+            const audio = document.getElementById('audioPlayer');
+            audio.src = URL.createObjectURL(mediaSource);
+            isMediaSourceReady = false; // 重置状态
+            
+            // 2. 连接WebSocket
+            websocket = new WebSocket('ws://192.168.30.73:8086/mse-audio');
+            websocket.onopen = function() {
+                console.log('WebSocket连接已建立');
+                websocket.send('requestAudio:6085b8a173dc44efa6b177f06fde6e23');
+            };
+            
+            websocket.onmessage = async function(event) {
+                console.log(event, 'event');
+                
+                if (typeof event.data === 'string') {
+                    const message = event.data;
+                    
+                    if (message.startsWith('MSE_INIT:')) {
+                        const mimeType = message.split(':')[1];
+                        console.log('收到服务器MIME类型:', mimeType);
+                        // 规范化MIME类型并初始化
+                        const normalizedMimeType = normalizeMimeType(mimeType);
+                        initializeMediaSource(normalizedMimeType, mimeType);
+                    } 
+                    else if (message.startsWith('PROGRESS:')) {
+                        const progress = message.split(':')[1];
+                        document.getElementById('progress').textContent = progress + '%';
+                    }
+                    else if (message === 'MSE_END') {
+                        console.log('音频传输完成');
+                        if (mediaSource && mediaSource.readyState === 'open') {
+                            mediaSource.endOfStream();
+                        }
+                    }
+                } else {
+                    // 处理二进制数据
+                    const arrayBuffer = await event.data.arrayBuffer();
+                    audioQueue.push(arrayBuffer);
+                    appendToSourceBuffer();
+                }
+            };
+            
+            websocket.onclose = function() {
+                console.log('WebSocket连接关闭');
+            };
+        }
+        
+        function initializeMediaSource(mimeType, originalMimeType) {
+            // 检查是否已经添加过监听器，避免重复添加
+            if (mediaSource.readyState === 'open') {
+                createSourceBuffer(mimeType, originalMimeType);
+            } else {
+                mediaSource.addEventListener('sourceopen', function() {
+                    createSourceBuffer(mimeType, originalMimeType);
+                }, { once: true }); // 使用 once 确保只执行一次
+            }
+        }
+        
+        function createSourceBuffer(mimeType, originalMimeType) {
+            // 首先检查格式是否支持
+            if (!MediaSource.isTypeSupported(mimeType)) {
+                console.warn(`格式不支持: ${mimeType}，尝试其他格式...`);
+                
+                // 如果是MP4格式，尝试其他支持的MP4格式
+                if (mimeType.includes('audio/mp4')) {
+                    const supportedFormats = getSupportedMp4Formats();
+                    if (supportedFormats.length > 0) {
+                        console.log('尝试使用支持的格式:', supportedFormats[0]);
+                        mimeType = supportedFormats[0];
+                    } else {
+                        alert(`错误：浏览器不支持音频格式 ${originalMimeType}。\n\n请检查：\n1. 后端是否发送了正确的MIME类型（应包含codecs参数）\n2. 浏览器是否支持该格式\n\n建议后端发送: audio/mp4; codecs="mp4a.40.2"`);
+                        isMediaSourceReady = false;
+                        return;
+                    }
+                } else {
+                    alert(`错误：浏览器不支持音频格式 ${mimeType}`);
+                    isMediaSourceReady = false;
+                    return;
+                }
+            }
+            
+            try {
+                // 创建SourceBuffer
+                sourceBuffer = mediaSource.addSourceBuffer(mimeType);
+                
+                sourceBuffer.mode = 'segments'; // 或 'sequence'
+                sourceBuffer.addEventListener('updateend', function() {
+                    isAppending = false;
+                    appendToSourceBuffer();
+                });
+                
+                isMediaSourceReady = true; // 标记为已准备好
+                console.log('MediaSource已初始化，MIME类型:', mimeType);
+            } catch (e) {
+                console.error('创建SourceBuffer失败:', e);
+                isMediaSourceReady = false;
+                
+                // 提供详细的错误信息
+                let errorMsg = `创建SourceBuffer失败: ${e.message}\n\n`;
+                errorMsg += `尝试的格式: ${mimeType}\n`;
+                errorMsg += `原始格式: ${originalMimeType || mimeType}\n\n`;
+                errorMsg += `建议：\n`;
+                errorMsg += `1. 检查后端发送的MIME类型是否正确\n`;
+                errorMsg += `2. 后端应发送: audio/mp4; codecs="mp4a.40.2"\n`;
+                errorMsg += `3. 查看上方"支持的格式"列表，确认浏览器支持的格式`;
+                
+                alert(errorMsg);
+            }
+        }
+        
+        function appendToSourceBuffer() {
+            if (!sourceBuffer || isAppending || audioQueue.length === 0) {
+                return;
+            }
+            
+            // 检查SourceBuffer状态
+            if (sourceBuffer.updating) {
+                return;
+            }
+            
+            isAppending = true;
+            const data = audioQueue.shift();
+            
+            try {
+                sourceBuffer.appendBuffer(data);
+            } catch (e) {
+                console.error('追加数据失败:', e);
+                isAppending = false;
+            }
+        }
+        
+        function playAudio() {
+            const audio = document.getElementById('audioPlayer');
+            
+            // 检查MediaSource是否准备好
+            if (!mediaSource || mediaSource.readyState !== 'open') {
+                console.warn('MediaSource尚未准备好，无法播放');
+                alert('请先加载音频，等待MediaSource准备完成');
+                return;
+            }
+            
+            // 检查SourceBuffer是否存在
+            if (!sourceBuffer) {
+                console.warn('SourceBuffer尚未创建，无法播放');
+                alert('请等待SourceBuffer创建完成');
+                return;
+            }
+            
+            // 检查是否有数据
+            if (sourceBuffer.buffered.length === 0 && audioQueue.length === 0) {
+                console.warn('还没有音频数据，无法播放');
+                alert('请等待音频数据加载');
+                return;
+            }
+            
+            // 使用Promise处理播放错误
+            audio.play().then(() => {
+                console.log('播放成功');
+            }).catch(error => {
+                console.error('播放失败:', error);
+                if (error.name === 'NotSupportedError') {
+                    alert('音频源尚未准备好，请等待数据加载完成后再播放');
+                } else {
+                    alert('播放失败: ' + error.message);
+                }
+            });
+        }
+        
+        function pauseAudio() {
+            const audio = document.getElementById('audioPlayer');
+            audio.pause();
+        }
+        
+        // 处理音频数据包丢失
+        function handleMissingData(start, end) {
+            console.warn(`数据丢失: ${start} - ${end}`);
+            // 可以向服务器请求重传
+            websocket.send(`requestSegment:${start}:${end}`);
+        }
+        // loadAudio()
+    </script>
+</body>
+</html>
